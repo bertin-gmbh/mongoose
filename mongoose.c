@@ -9695,10 +9695,26 @@ void mg_multicast_restore(struct mg_connection *c, uint8_t *from) {
 
 #define MG_TCPIP_SYN_MS 15000  // Timeout for connection establishment
 #define MG_TCPIP_FIN_MS 1000   // Timeout for closing connection
+#ifndef MG_TCPIP_RTX_MS
 #define MG_TCPIP_RTX_MS 1000   // Initial retransmission timeout (RFC-6298, 2.1)
+#endif
+#ifndef MG_TCPIP_RTX_MAX_MS
 #define MG_TCPIP_RTX_MAX_MS 60000  // Minimum permitted RTO cap (RFC-6298, 2.5)
+#endif
 #define MG_TCPIP_RTX_R1 3  // Delivery-problem threshold (RFC-9293, 3.8.3)
-// No R2: MG_TCPIP_KEEPALIVE_MS eventually closes non-responsive peers
+// R2 (RFC-9293, 3.8.3): RTOs without ACK progress after which the connection
+// is dropped ("retransmit timeout"). 0 = no R2: MG_TCPIP_KEEPALIVE_MS
+// eventually closes non-responsive peers. A local link can set a short RTO cap
+// plus R2 to recover quickly after an outage and give up on a dead peer early.
+#ifndef MG_TCPIP_RTX_TRIES
+#define MG_TCPIP_RTX_TRIES 0
+#endif
+#if MG_TCPIP_RTX_TRIES < 0 || MG_TCPIP_RTX_TRIES > 255
+#error "MG_TCPIP_RTX_TRIES must be 0..255 (uint8_t txq_retries)"
+#endif
+#if MG_TCPIP_RTX_MAX_MS < MG_TCPIP_RTX_MS
+#error "MG_TCPIP_RTX_MAX_MS must not be below MG_TCPIP_RTX_MS"
+#endif
 
 #ifndef MG_TCPIP_WIN
 #define MG_TCPIP_WIN 6000  // TCP window size
@@ -11898,6 +11914,12 @@ static void mg_tcpip_poll(struct mg_tcpip_if *ifp, uint64_t now) {
     }
     if (s->retransmit && s->txq.len > 0 && ifp->now > s->txq_timer) {
       if (s->txq_retries < 255) s->txq_retries++;
+#if MG_TCPIP_RTX_TRIES > 0
+      if (s->txq_retries >= MG_TCPIP_RTX_TRIES) {
+        proto_error(c, true, "retransmit timeout");  // R2: peer gone
+        continue;
+      }
+#endif
       // R1 reports a delivery problem; it does not close (RFC-9293, 3.8.3).
       if (s->txq_retries == MG_TCPIP_RTX_R1)
         MG_ERROR(("%lu retransmit", c->id));
