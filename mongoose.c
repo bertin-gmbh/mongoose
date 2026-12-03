@@ -9728,6 +9728,26 @@ void mg_multicast_restore(struct mg_connection *c, uint8_t *from) {
 #define MG_TCPIP_TXQ_ALIGN 1024  // Retransmit queue allocation quantum
 #endif
 
+// Retransmit queue for a whole window: MG_TCPIP_WIN plus the 4-byte length of
+// up to 8 segments, rounded up to the allocation quantum (6144 by default)
+#define MG_TCPIP_TXQ_WIN_SIZE                                        \
+  ((MG_TCPIP_WIN + 8 * 4 + MG_TCPIP_TXQ_ALIGN - 1) / MG_TCPIP_TXQ_ALIGN * \
+   MG_TCPIP_TXQ_ALIGN)
+
+// Largest retransmit queue of a connection; segments are shortened to fit
+#ifndef MG_TCPIP_TXQ_MAX
+#define MG_TCPIP_TXQ_MAX MG_TCPIP_TXQ_WIN_SIZE
+#endif
+
+// Heap policy hook: may a retransmit queue allocate a buffer of n bytes now
+// (growing allocates the new buffer before it frees the old one)? A device
+// whose heap is shared with the rest of the firmware keeps a reserve free:
+// #define MG_TCPIP_TXQ_ALLOW(n) (free_heap() >= (n) + RESERVE). A refusal is
+// backpressure: the data waits in c->send and is offered again on every poll.
+#ifndef MG_TCPIP_TXQ_ALLOW
+#define MG_TCPIP_TXQ_ALLOW(n) true
+#endif
+
 struct connstate {
   uint32_t seq, ack;   // TCP seq/ack counters
   uint64_t timer;      // TCP timer (see 'ttype' below)
@@ -9754,6 +9774,7 @@ struct connstate {
   bool is_full;          // Advertise a zero receive window
   bool is_closing;       // Finished, remove connection (TCP after FIN)
   bool send_rst;         // Send RST before removing a TCP connection
+  bool txq_oom_logged;   // A failed txq allocation was logged
   struct mg_iobuf txq;   // Length-prefixed sent TCP segments (RFC-9293, 3.8)
 };
 
@@ -11154,13 +11175,68 @@ static size_t txq_next(struct connstate *s, uint8_t **buf) {
   return len;
 }
 
+static size_t txq_align(struct connstate *s, size_t n) {
+  size_t align = s->txq.align > 0 ? s->txq.align : 1;
+  return (n + align - 1) / align * align;  // as mg_iobuf_resize()
+}
+
+// Grow the txq to size bytes, as mg_iobuf_resize() but without its MG_ERROR on
+// a failed allocation: txq_room() logs that once per connection
+static bool txq_grow(struct connstate *s, size_t size) {
+  unsigned char *p = (unsigned char *) mg_calloc(1, size);
+  if (p == NULL) return false;
+  if (s->txq.len > 0) memcpy(p, s->txq.buf, s->txq.len);
+  mg_bzero(s->txq.buf, s->txq.size);
+  mg_free(s->txq.buf);
+  s->txq.buf = p, s->txq.size = size;
+  return true;
+}
+
+// Room for a segment of len bytes in the txq: len if it fits or the txq may
+// grow for it, else what is left of the allocated buffer (0: wait for ACKs or
+// heap). The txq grows up to MG_TCPIP_TXQ_MAX and only as MG_TCPIP_TXQ_ALLOW()
+// permits; a refusal is backpressure, not an error, so nothing is logged. The
+// first growth allocates the whole window at once (growing in quanta cost up to
+// six calloc + copy + free per connection and fragmented the heap with several
+// parallel connections); only when that is refused or fails (no free block
+// that large) does it grow by what this segment needs. It never shrinks
+// (mg_iobuf_add() would, for every segment); mg_mgr_poll() frees it when the
+// connection is idle.
+static size_t txq_room(struct connstate *s, size_t len) {
+  size_t off = s->txq.len, hdr = sizeof(uint32_t), need = off + hdr + len;
+  size_t size = txq_align(s, need);
+  size_t want = txq_align(s, MG_TCPIP_TXQ_WIN_SIZE < MG_TCPIP_TXQ_MAX
+                                 ? MG_TCPIP_TXQ_WIN_SIZE
+                                 : MG_TCPIP_TXQ_MAX);
+  bool failed = false;
+  if (len == 0 || need <= s->txq.size) return len;
+  if (size <= MG_TCPIP_TXQ_MAX) {
+    if (want > size && MG_TCPIP_TXQ_ALLOW(want)) {
+      if (txq_grow(s, want)) return len;
+      failed = true;  // e.g. no free block that large: try the segment's size
+    }
+    if (MG_TCPIP_TXQ_ALLOW(size)) {
+      if (txq_grow(s, size)) return len;
+      failed = true;
+    }
+    // Asked again on every poll: log the first failure of a connection only
+    if (failed && !s->txq_oom_logged) {
+      s->txq_oom_logged = true;
+      MG_ERROR(("txq %lu->%lu: out of memory", (unsigned long) s->txq.size,
+                (unsigned long) size));
+    }
+  }
+  return s->txq.size > off + hdr ? s->txq.size - off - hdr : 0;
+}
+
 static bool txq_add(struct connstate *s, const void *buf, size_t len) {
   uint32_t n = (uint32_t) len;
   size_t off = s->txq.len, total = sizeof(n) + len;
   assert(len > 0);
-  if (mg_iobuf_add(&s->txq, off, NULL, total) != total) return false;
+  if (off + total > s->txq.size) return false;  // txq_room() makes room
   memcpy(s->txq.buf + off, &n, sizeof(n));
   memcpy(s->txq.buf + off + sizeof(n), buf, len);
+  s->txq.len = off + total;
   return true;
 }
 
@@ -11184,6 +11260,9 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
     if (len > s->dmss) len = s->dmss;  // RFC-6691, reduce if sending opts
     if (len > room) len = room;
     if (s->retransmit) {
+      // txq full or heap policy refused: the rest stays in c->send and
+      // mg_mgr_poll() offers it again; ACKs (or the RTO) make room
+      if ((len = txq_room(s, len)) == 0) return MG_IO_WAIT;
       if (was_empty) s->txq_seq = s->txq_una = s->seq;
       if (!txq_add(s, buf, len)) return MG_IO_WAIT;
     }
@@ -12152,6 +12231,12 @@ void mg_mgr_poll(struct mg_mgr *mgr, int ms) {
       if (can_write(c)) write_conn(c);
       if (is_tls && c->send.len == 0) flush = mg_tls_flush(c);
     }
+    // An idle connection (nothing unacknowledged, nothing waiting) frees its
+    // txq: kept, the txqs of idle keep-alive connections hold heap that the
+    // MG_TCPIP_TXQ_ALLOW() policy leaves for sending ones. Sending again costs
+    // one allocation per burst.
+    if (s->txq.size > 0 && s->txq.len == 0 && c->send.len == 0 && flush == 0)
+      mg_iobuf_free(&s->txq);
     if (flush == MG_IO_ERR) proto_error(c, false, "tx err"); // should RST but
     if (c->is_draining && c->send.len == 0 &&
         (c->is_udp ||
