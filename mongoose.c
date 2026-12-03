@@ -19033,9 +19033,17 @@ static bool mg_tls_encrypt(struct mg_connection *c, const uint8_t *msg,
   nonce[10] ^= (uint8_t) ((seq >> 8) & 255U);
   nonce[11] ^= (uint8_t) ((seq) & 255U);
 
-  if (mg_iobuf_add(wio, wio->len, hdr, sizeof(hdr)) == 0 ||
-      !mg_iobuf_resize(wio, wio->len + encsz))
+  // Out of memory: take back the record header already added (a header without
+  // its record would corrupt the stream) and close the connection
+  if (mg_iobuf_add(wio, wio->len, hdr, sizeof(hdr)) == 0) {
+    mg_error(c, "TLS OOM");
     return false;
+  }
+  if (!mg_iobuf_resize(wio, wio->len + encsz)) {
+    wio->len -= sizeof(hdr);
+    mg_error(c, "TLS OOM");
+    return false;
+  }
   outmsg = wio->buf + wio->len;
   tag = wio->buf + wio->len + msgsz + 1;
   memmove(outmsg, msg, msgsz);
@@ -19045,7 +19053,11 @@ static bool mg_tls_encrypt(struct mg_connection *c, const uint8_t *msg,
   {
     size_t n;
     uint8_t *enc = (uint8_t *) mg_calloc(1, msgsz + 256 + 1);
-    if (enc == NULL) return false;
+    if (enc == NULL) {
+      wio->len -= sizeof(hdr);
+      mg_error(c, "TLS OOM");
+      return false;
+    }
     n = mg_chacha20_poly1305_encrypt(enc, key, nonce, associated_data,
                                      sizeof(associated_data), outmsg,
                                      msgsz + 1);
@@ -21271,6 +21283,13 @@ static void sync_time_cb(struct mg_connection *c, int ev, void *ev_data) {
   (void) ev_data;
 }
 
+// Wipe and free a decoded private key (DER buffer from mg_parse_pem())
+static void free_secret(struct mg_str key) {
+  if (key.buf == NULL) return;
+  mg_bzero((unsigned char *) key.buf, key.len);
+  mg_free((void *) key.buf);
+}
+
 void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
   struct mg_str key;
   struct tls_data *tls =
@@ -21349,7 +21368,7 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     } else { // parse again for a possible DER (or a truncated begin string)
       if (mg_parse_pem(opts->cert, mg_str_s("CERTIFICATE"), &tls->cert_der) <
           0) {
-        MG_ERROR(("Failed to load certificate"));
+        mg_error(c, "Failed to load certificate");  // close, do not serve
         return;
       }
     }
@@ -21367,11 +21386,12 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     if (key.len < (2 + 5 + 32) || key.buf[0] != 0x30 ||
         (key.buf[1] & 0x80) != 0 ||
         memcmp(key.buf + 2, "\x02\x01\x01\x04\x20", 5) != 0) {
-      mg_error(c, "EC private key: invalid ASN.1");
-    } else {
-      memmove(tls->ec_key, key.buf + 7, 32);
+      free_secret(key);
+      mg_error(c, "EC private key: invalid ASN.1");  // no handshake without key
+      return;
     }
-    mg_free((void *) key.buf);
+    memmove(tls->ec_key, key.buf + 7, 32);
+    free_secret(key);
   } else if (mg_parse_pem(opts->key, mg_str_s("RSA PRIVATE KEY"), &key) == 0) {
     struct mg_rsa_key rsa_key;
     // RSA private key found, store it for later use
@@ -21381,7 +21401,7 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     // we keep the DER buffer, rsa_key just points into it
     if (mg_rsa_parse_key((const uint8_t *) key.buf, key.len, &rsa_key) < 0) {
       MG_ERROR(("Failed to parse RSA private key structure"));
-      mg_free((void *) key.buf);
+      free_secret(key);
       tls->rsa_key_der = mg_str_n(NULL, 0);
       mg_error(c, "Invalid RSA private key format");
       return;
@@ -21406,11 +21426,11 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
         tls->rsa_key_der = key;
         MG_INFO(("Parsed PKCS#8 RSA private key: %d bytes", (int) key.len));
       } else {
-        mg_free((void *) key.buf);
+        free_secret(key);
         MG_VERBOSE(("Parsed PKCS#8 EC private key"));
       }
     } else {
-      mg_free((void *) key.buf);
+      free_secret(key);
       mg_error(c, "Unsupported PKCS#8 private key format, algorithm, or curve");
       return;
     }
@@ -21457,7 +21477,7 @@ void mg_tls_free(struct mg_connection *c) {
       mg_free(tls->ca_bundle_der);
     }
     mg_free((void *) tls->ca_der.buf);
-    mg_free((void *) tls->rsa_key_der.buf);
+    free_secret(tls->rsa_key_der);
     mg_bzero((unsigned char *) tls, sizeof(*tls));  // Wipe keys and secrets
   }
   mg_free(c->tls);
