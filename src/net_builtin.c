@@ -1743,9 +1743,17 @@ static void read_conn(struct mg_connection *c, struct pkt *pkt) {
       // is flushed, then send our FIN.
       c->is_draining = 1;
     }
-    tx_tcp(c->mgr->ifp, s->mac, &c->loc, &c->rem, c->dscp, flags,
-           mg_htonl(s->seq), mg_htonl(s->ack), s->is_full ? 0 : MG_TCPIP_WIN,
-           "", 0);
+    if (s->ttype == MIP_TTYPE_FIN) {  // our FIN is out: ACK theirs, nothing follows
+      tx_tcp(c->mgr->ifp, s->mac, &c->loc, &c->rem, c->dscp, flags,
+             mg_htonl(s->seq), mg_htonl(s->ack), s->is_full ? 0 : MG_TCPIP_WIN,
+             "", 0);
+    } else {
+      // Peer closed first: our FIN+ACK normally follows in this poll and
+      // acknowledges the peer's FIN, else the ACK timer does (delayed ACK,
+      // RFC-9293 3.8.6.3). A bare ACK sent right before our FIN made the FIN
+      // get lost on a WINC1500 Wi-Fi link (peer stuck in FIN-WAIT-2).
+      settmout(c, MIP_TTYPE_ACK);
+    }
   } else if (pkt->pay.len <= 1 && mg_ntohl(pkt->tcp->seq) == s->ack - 1) {
     // Keep-Alive (RFC-9293 3.8.4, allow erroneous implementations)
     MG_VERBOSE(("%lu keepalive ACK", c->id));
