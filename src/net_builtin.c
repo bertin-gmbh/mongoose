@@ -1960,16 +1960,20 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
           backlog_remove(c, (uint16_t) key);  // safety net for lousy networks
       }  // what should we do when port=0 ? Linux takes port 0 as any other
          // port
-    } else if (pkt->tcp->flags == TH_ACK) {
-      // listener receives an ACK
+    } else if ((pkt->tcp->flags & (TH_ACK | TH_SYN | TH_RST)) == TH_ACK) {
+      // listener receives an ACK. Over a lossy link the handshake's own ACK
+      // may be lost: the client's first data segment (PSH+ACK) carries the
+      // same acknowledgment number (RFC-9293, 3.5) and completes it as well;
+      // its payload is then processed on the new connection
       struct mg_backlog *b = NULL;
       if ((uint16_t) (mg_htonl(pkt->tcp->ack) - 1) ==
           mg_htons(pkt->tcp->sport)) {
         uint16_t key = (uint16_t) ((mg_htonl(pkt->tcp->ack) - 1) >> 16);
         b = backlog_retrieve(c, key, pkt->tcp->sport);
-        if (b != NULL) {                // ACK is a response to a SYN+ACK
-          accept_conn(c, pkt, b->mss);  // pass options
+        if (b != NULL) {  // ACK is a response to a SYN+ACK
+          struct mg_connection *nc = accept_conn(c, pkt, b->mss);
           backlog_remove(c, key);
+          if (nc != NULL && pkt->tcp->flags != TH_ACK) read_conn(nc, pkt);
         }  // else not an actual match, reset
       }
       if (b == NULL) tx_tcp_rst(ifp, pkt, true);
