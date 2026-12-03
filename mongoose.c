@@ -9775,6 +9775,9 @@ struct connstate {
   bool is_closing;       // Finished, remove connection (TCP after FIN)
   bool send_rst;         // Send RST before removing a TCP connection
   bool txq_oom_logged;   // A failed txq allocation was logged
+  bool in_recovery;      // Loss recovery in progress (RFC-6582)
+  uint8_t dup_acks;      // Duplicate ACKs for txq_una (RFC-5681, 3.2)
+  uint32_t recover;      // Highest sequence sent when the loss was detected
   struct mg_iobuf txq;   // Length-prefixed sent TCP segments (RFC-9293, 3.8)
 };
 
@@ -11263,7 +11266,10 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
       // txq full or heap policy refused: the rest stays in c->send and
       // mg_mgr_poll() offers it again; ACKs (or the RTO) make room
       if ((len = txq_room(s, len)) == 0) return MG_IO_WAIT;
-      if (was_empty) s->txq_seq = s->txq_una = s->seq;
+      if (was_empty) {
+        s->txq_seq = s->txq_una = s->seq;
+        s->dup_acks = 0, s->in_recovery = false;
+      }
       if (!txq_add(s, buf, len)) return MG_IO_WAIT;
     }
     sent = tx_tcp(ifp, s->mac, &c->loc, &c->rem, c->dscp, TH_PUSH | TH_ACK,
@@ -11308,8 +11314,30 @@ static void handle_tls_recv(struct mg_connection *c) {
   }
 }
 
-static void handle_ack(struct connstate *s, uint32_t ackno, uint16_t win,
-                       uint64_t now) {
+// Send the front retransmission-queue segment (RFC-9293, 3.10.8); false if
+// there is none or sending failed (the connection is then closed). A frame the
+// driver refuses (0) is tried again at the next RTO.
+static bool txq_send_front(struct mg_connection *c) {
+  struct connstate *s = (struct connstate *) (c + 1);
+  uint8_t *buf = NULL;
+  size_t len = txq_next(s, &buf);
+  if (len == 0 ||
+      tx_tcp(c->mgr->ifp, s->mac, &c->loc, &c->rem, c->dscp, TH_PUSH | TH_ACK,
+             mg_htonl(s->txq_seq), mg_htonl(s->ack),
+             s->is_full ? 0 : MG_TCPIP_WIN, buf, len) == (size_t) -1) {
+    proto_error(c, false, "retransmit"); // should RST, but sending just failed
+    return false;
+  }
+  return true;
+}
+
+// paylen: payload of the segment that carried the ACK. The third duplicate
+// ACK re-sends the front segment at once (fast retransmit, RFC-5681, 3.2), so
+// one lost frame costs a round trip instead of an RTO; during that recovery a
+// partial ACK re-sends the next missing segment (NewReno, RFC-6582).
+static void handle_ack(struct mg_connection *c, uint32_t ackno, uint16_t win,
+                       size_t paylen, uint64_t now) {
+  struct connstate *s = (struct connstate *) (c + 1);
   if (ackno > s->seq) return;
   if (s->retransmit && s->txq.len > 0) {
     if (ackno < s->txq_una) return;
@@ -11322,9 +11350,23 @@ static void handle_ack(struct connstate *s, uint32_t ackno, uint16_t win,
       }
       s->txq_una = ackno;
       s->txq_retries = 0;
+      s->dup_acks = 0;
       // Restart RTO when an ACK acknowledges new data (RFC-6298, 5.3)
       s->txq_timer = now + MG_TCPIP_RTX_MS;
-    }  // else: dup ack, ignore it but handle its window upddate
+      if (s->in_recovery) {
+        if ((int32_t) (ackno - s->recover) >= 0) {  // wrap-safe
+          s->in_recovery = false;  // full ACK: everything in flight arrived
+        } else if (s->txq.len > 0 && !txq_send_front(c)) {
+          return;  // partial ACK: the next segment is missing too
+        }
+      }
+    } else if (paylen == 0 && win == s->win && s->dup_acks < 255 &&
+               ++s->dup_acks == 3 && !s->in_recovery) {
+      // duplicate ACK: no data, same window (a window update is not one)
+      if (!txq_send_front(c)) return;
+      s->in_recovery = true, s->recover = s->seq;
+      s->txq_timer = now + MG_TCPIP_RTX_MS;
+    }  // dup ACK: handle its window update below
   } else if (ackno < (s->seq - s->win)) {
     return;
   }
@@ -11332,21 +11374,13 @@ static void handle_ack(struct connstate *s, uint32_t ackno, uint16_t win,
   s->win = win;
 }
 
+// RTO expired: re-send the front segment and back off (RFC-6298, 5.5)
 static void retransmit(struct mg_connection *c) {
   struct connstate *s = (struct connstate *) (c + 1);
   struct mg_tcpip_if *ifp = c->mgr->ifp;
-  uint8_t *buf, i;
+  uint8_t i;
   uint64_t rto;
-  size_t len = txq_next(s, &buf);
-  // Send the front retransmission-queue segment only (RFC-9293, 3.10.8)
-  if (len == 0 ||
-      tx_tcp(ifp, s->mac, &c->loc, &c->rem, c->dscp, TH_PUSH | TH_ACK,
-             mg_htonl(s->txq_seq), mg_htonl(s->ack),
-             s->is_full ? 0 : MG_TCPIP_WIN, buf, len) == (size_t) -1) {
-    proto_error(c, false, "retransmit"); // should RST, but sending just failed
-    return;
-  }
-  // Back off RTO after every timeout (RFC-6298, 5.5)
+  if (!txq_send_front(c)) return;
   for (i = 0, rto = MG_TCPIP_RTX_MS;
        i < s->txq_retries && rto < MG_TCPIP_RTX_MAX_MS; i++) {
     rto *= 2;
@@ -11408,8 +11442,9 @@ static void read_conn(struct mg_connection *c, struct pkt *pkt) {
   }
   // Now process the segment for ACK and payload
   if (pkt->tcp->flags & TH_ACK) {
-    handle_ack(s, mg_ntohl(pkt->tcp->ack), mg_ntohs(pkt->tcp->win),
-               c->mgr->ifp->now);
+    handle_ack(c, mg_ntohl(pkt->tcp->ack), mg_ntohs(pkt->tcp->win),
+               pkt->pay.len, c->mgr->ifp->now);
+    if (s->is_closing) return;  // retransmission failed (proto_error)
     if (pkt->pay.len == 0 && s->fin_rcvd && s->ttype == MIP_TTYPE_FIN)
       s->twclosure = true;
   }
@@ -12002,6 +12037,8 @@ static void mg_tcpip_poll(struct mg_tcpip_if *ifp, uint64_t now) {
       // R1 reports a delivery problem; it does not close (RFC-9293, 3.8.3).
       if (s->txq_retries == MG_TCPIP_RTX_R1)
         MG_ERROR(("%lu retransmit", c->id));
+      // Everything in flight may be lost: recover segment by segment
+      s->in_recovery = true, s->recover = s->seq, s->dup_acks = 0;
       retransmit(c);
     }
     if (ifp->now > s->timer) {
