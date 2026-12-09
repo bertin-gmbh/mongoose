@@ -72,10 +72,22 @@ static const char *mg_phy_id_to_str(uint16_t id1, uint16_t id2) {
   }
 }
 
+// Longest wait for the PHY's BCR reset bit, ms: an absent PHY or a stuck MDIO reads 0xffff (bertin: AS-223)
+#ifndef MG_PHY_RESET_TIMEOUT_MS
+#define MG_PHY_RESET_TIMEOUT_MS 500
+#endif
+
 void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   uint16_t id1, id2;
+  uint64_t t0;
   phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(15));  // Reset PHY
-  while (phy->read_reg(phy_addr, MG_PHY_REG_BCR) & MG_BIT(15)) (void) 0;
+  t0 = mg_millis();
+  while (phy->read_reg(phy_addr, MG_PHY_REG_BCR) & MG_BIT(15)) {
+    if (mg_millis() - t0 >= MG_PHY_RESET_TIMEOUT_MS) {
+      MG_ERROR(("PHY reset timeout"));
+      break;
+    }
+  }
   // MG_PHY_REG_BCR[12]: Autonegotiation is default unless hw says otherwise
 
   id1 = phy->read_reg(phy_addr, MG_PHY_REG_ID1);

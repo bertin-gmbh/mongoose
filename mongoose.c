@@ -34182,10 +34182,22 @@ static const char *mg_phy_id_to_str(uint16_t id1, uint16_t id2) {
   }
 }
 
+// Longest wait for the PHY's BCR reset bit, ms: an absent PHY or a stuck MDIO reads 0xffff (bertin: AS-223)
+#ifndef MG_PHY_RESET_TIMEOUT_MS
+#define MG_PHY_RESET_TIMEOUT_MS 500
+#endif
+
 void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   uint16_t id1, id2;
+  uint64_t t0;
   phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(15));  // Reset PHY
-  while (phy->read_reg(phy_addr, MG_PHY_REG_BCR) & MG_BIT(15)) (void) 0;
+  t0 = mg_millis();
+  while (phy->read_reg(phy_addr, MG_PHY_REG_BCR) & MG_BIT(15)) {
+    if (mg_millis() - t0 >= MG_PHY_RESET_TIMEOUT_MS) {
+      MG_ERROR(("PHY reset timeout"));
+      break;
+    }
+  }
   // MG_PHY_REG_BCR[12]: Autonegotiation is default unless hw says otherwise
 
   id1 = phy->read_reg(phy_addr, MG_PHY_REG_ID1);
@@ -36478,11 +36490,32 @@ static uint8_t s_rxno;                               // Current RX descriptor
 
 static struct mg_tcpip_if *s_ifp;  // MIP interface
 
+// MII busy wait bound, in polls: a frame is 64 MDC cycles of at most HCLK / 124 and a poll takes at
+// least one HCLK cycle, so this is >= 25 frames at any HCLK and needs no time base (bertin: AS-223)
+#ifndef MG_STM32F_MDIO_MAX_POLLS
+#define MG_STM32F_MDIO_MAX_POLLS 200000
+#endif
+
+// Wait for the end of an MDIO frame; false if MII busy stays set (MAC fault)
+static bool eth_mdio_wait(void) {
+  static uint32_t s_timeouts;  // MDIO timeouts so far, for the log
+  uint32_t n = 0;
+  while (ETH->MACMIIAR & MG_BIT(0)) {
+    if (++n >= MG_STM32F_MDIO_MAX_POLLS) {
+      if ((s_timeouts++ & 63U) == 0) {  // The first, then every 64th
+        MG_ERROR(("MDIO timeout, %lu total", (unsigned long) s_timeouts));
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 static uint16_t eth_read_phy(uint8_t addr, uint8_t reg) {
   ETH->MACMIIAR &= (7 << 2);
   ETH->MACMIIAR |= ((uint32_t) addr << 11) | ((uint32_t) reg << 6);
   ETH->MACMIIAR |= MG_BIT(0);
-  while (ETH->MACMIIAR & MG_BIT(0)) (void) 0;
+  if (!eth_mdio_wait()) return 0xffff;  // As a PHY that does not answer
   return ETH->MACMIIDR & 0xffff;
 }
 
@@ -36491,7 +36524,7 @@ static void eth_write_phy(uint8_t addr, uint8_t reg, uint16_t val) {
   ETH->MACMIIAR &= (7 << 2);
   ETH->MACMIIAR |= ((uint32_t) addr << 11) | ((uint32_t) reg << 6) | MG_BIT(1);
   ETH->MACMIIAR |= MG_BIT(0);
-  while (ETH->MACMIIAR & MG_BIT(0)) (void) 0;
+  (void) eth_mdio_wait();
 }
 
 static uint32_t get_hclk(void) {
