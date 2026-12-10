@@ -11507,16 +11507,21 @@ struct mg_backlog {
   uint16_t mss : 14;  // peer MSS, capped at 16383 (above any interface MTU)
   uint16_t age : 2;
 };
+typedef char mg_backlog_entry_is_6_bytes[sizeof(struct mg_backlog) == 6 ? 1 : -1];
 
+// Returns the entry's key, -1 if the backlog is full; *fresh tells whether
+// the entry is new (else a retransmitted SYN found its own entry)
 static int backlog_insert(struct mg_connection *c, uint16_t port,
-                          uint16_t mss, uint16_t cseq) {
+                          uint16_t mss, uint16_t cseq, bool *fresh) {
   struct mg_backlog *p = (struct mg_backlog *) c->data;
   size_t i, n = sizeof(c->data) / sizeof(*p);
+  *fresh = false;
   for (i = 0; i < n; i++) {  // a retransmitted SYN keeps its entry (and ISN)
     if (p[i].port != port || p[i].cseq != cseq) continue;
     p[i].age = 2;
     return (int) i;
   }
+  *fresh = true;
   for (i = 0; i < n; i++) {
     if (p[i].port != 0) continue;
     p[i].age = 2;  // remove after two calls, average 1.5 call rate
@@ -11638,18 +11643,21 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
       // listener receives a connection request
       struct connstate cs;  // At this point, s = NULL, there is no connection
       int key;
+      bool fresh;
       uint32_t isn;
       if (pkt->tcp->sport != 0) {
         if (!handle_opt(&cs, pkt->tcp, pkt->ip6 != NULL))
           return;  // process options (MSS)
         key = backlog_insert(c, pkt->tcp->sport, cs.dmss,  // options (MSS)
-                             (uint16_t) (mg_ntohl(pkt->tcp->seq) + 1));
+                             (uint16_t) (mg_ntohl(pkt->tcp->seq) + 1), &fresh);
         if (key < 0) return;  // no room in backlog, discard SYN, client retries
         // Use peer's src port and bl key as ISN, to later identify the
         // handshake
         isn = (mg_htonl(((uint32_t) key << 16) | mg_ntohs(pkt->tcp->sport)));
-        if (tx_tcp_ctrlresp(ifp, pkt, TH_SYN | TH_ACK, isn) == 0)
-          backlog_remove(c, (uint16_t) key);  // safety net for lousy networks
+        // safety net for lousy networks; an entry whose earlier SYN-ACK went
+        // out stays: the client may answer that one
+        if (tx_tcp_ctrlresp(ifp, pkt, TH_SYN | TH_ACK, isn) == 0 && fresh)
+          backlog_remove(c, (uint16_t) key);
       }  // what should we do when port=0 ? Linux takes port 0 as any other
          // port
     } else if ((pkt->tcp->flags & (TH_ACK | TH_SYN | TH_RST)) == TH_ACK) {
