@@ -1825,19 +1825,28 @@ static void read_conn(struct mg_connection *c, struct pkt *pkt) {
 }
 
 // TCP backlog
+// 6 bytes per entry, as many entries as before the client ISN was kept
 struct mg_backlog {
-  uint16_t port, mss;  // use port=0 for available entries
-  uint8_t age;
+  uint16_t port;      // use port=0 for available entries
+  uint16_t cseq;      // low 16 bits of the client's ISN + 1: where data starts
+  uint16_t mss : 14;  // peer MSS, capped at 16383 (above any interface MTU)
+  uint16_t age : 2;
 };
 
 static int backlog_insert(struct mg_connection *c, uint16_t port,
-                          uint16_t mss) {
+                          uint16_t mss, uint16_t cseq) {
   struct mg_backlog *p = (struct mg_backlog *) c->data;
-  size_t i;
-  for (i = 0; i < sizeof(c->data) / sizeof(*p); i++) {
+  size_t i, n = sizeof(c->data) / sizeof(*p);
+  for (i = 0; i < n; i++) {  // a retransmitted SYN keeps its entry (and ISN)
+    if (p[i].port != port || p[i].cseq != cseq) continue;
+    p[i].age = 2;
+    return (int) i;
+  }
+  for (i = 0; i < n; i++) {
     if (p[i].port != 0) continue;
     p[i].age = 2;  // remove after two calls, average 1.5 call rate
-    p[i].port = port, p[i].mss = mss;
+    p[i].port = port, p[i].cseq = cseq;
+    p[i].mss = (uint16_t) (mss > 0x3FFF ? 0x3FFF : mss) & 0x3FFF;
     return (int) i;
   }
   return -1;
@@ -1958,8 +1967,8 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
       if (pkt->tcp->sport != 0) {
         if (!handle_opt(&cs, pkt->tcp, pkt->ip6 != NULL))
           return;  // process options (MSS)
-        key = backlog_insert(c, pkt->tcp->sport,
-                             cs.dmss);  // backlog options (MSS)
+        key = backlog_insert(c, pkt->tcp->sport, cs.dmss,  // options (MSS)
+                             (uint16_t) (mg_ntohl(pkt->tcp->seq) + 1));
         if (key < 0) return;  // no room in backlog, discard SYN, client retries
         // Use peer's src port and bl key as ISN, to later identify the
         // handshake
@@ -1970,21 +1979,31 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
          // port
     } else if ((pkt->tcp->flags & (TH_ACK | TH_SYN | TH_RST)) == TH_ACK) {
       // listener receives an ACK. Over a lossy link the handshake's own ACK
-      // may be lost: the client's first data segment (PSH+ACK) carries the
-      // same acknowledgment number (RFC-9293, 3.5) and completes it as well;
-      // its payload is then processed on the new connection
+      // may be lost: the client's first data segment carries the same
+      // acknowledgment number (RFC-9293, 3.5) and completes it as well; its
+      // payload is then processed on the new connection. The connection's
+      // receive offset comes from the segment's SEQ, so only a segment at the
+      // client's ISN + 1 may open it: a later one (its predecessors lost) or
+      // one of an older connection on the same port would start the stream
+      // in the middle. Such a segment is dropped without RST, the client
+      // retransmits the first one
       struct mg_backlog *b = NULL;
+      bool mid_stream = false;
       if ((uint16_t) (mg_htonl(pkt->tcp->ack) - 1) ==
           mg_htons(pkt->tcp->sport)) {
         uint16_t key = (uint16_t) ((mg_htonl(pkt->tcp->ack) - 1) >> 16);
         b = backlog_retrieve(c, key, pkt->tcp->sport);
+        if (b != NULL && (uint16_t) mg_ntohl(pkt->tcp->seq) != b->cseq) {
+          b = NULL, mid_stream = true;
+        }
         if (b != NULL) {  // ACK is a response to a SYN+ACK
           struct mg_connection *nc = accept_conn(c, pkt, b->mss);
           backlog_remove(c, key);
-          if (nc != NULL && pkt->tcp->flags != TH_ACK) read_conn(nc, pkt);
+          if (nc != NULL && (pkt->pay.len > 0 || pkt->tcp->flags != TH_ACK))
+            read_conn(nc, pkt);
         }  // else not an actual match, reset
       }
-      if (b == NULL) tx_tcp_rst(ifp, pkt, true);
+      if (b == NULL && !mid_stream) tx_tcp_rst(ifp, pkt, true);
     } else if (pkt->tcp->flags & TH_RST) {
       // silently discard
     } else if (pkt->tcp->flags & TH_ACK) {  // ACK + something else != RST
